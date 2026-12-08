@@ -11,8 +11,10 @@ from concurrent.futures import Future
 from pathlib import Path
 
 import torch
-from torch.cuda.random import device_count
+from pydantic import TypeAdapter, ValidationError
+from torch.cuda.random import device_count  # noqa
 
+from marine_litter.landmask import NoWaterError, load_sea_areas
 from marine_litter.ml_settings import MLSettings
 from marine_litter.tif_processing import load_model, predict_litter
 from marine_litter.zip_processing import process_zip
@@ -34,14 +36,15 @@ def show_progress(futures: list[Future[Path | None]]) -> None:
         time.sleep(5)
 
 
-def move_predictions_to_output_path(input_path: Path, output_path: Path) -> list[Path]:
-    """Move predicted files to output directory.
-    :param input_path: directory containing the original TIFFs and the predicted TIFFs
+def move_predictions_to_output_path(predicted_files: list[Path], output_path: Path) -> list[Path]:
+    """Move the predicted files of this run to the output directory.
+    Only these are moved: stale predictions of an interrupted run must not be published.
+    :param predicted_files: the predicted TIFFs of this run
     :param output_path: directory to move the predicted TIFFs to
     :returns: list of moved files
     """
     moved_files = []
-    for prediction_tif in input_path.glob("*_prediction.tif"):
+    for prediction_tif in predicted_files:
         try:
             shutil.move(prediction_tif, output_path / prediction_tif.name)
             moved_files.append(prediction_tif)
@@ -85,11 +88,10 @@ def update_dates_json(dates_path: Path, predicted_files: list[Path]) -> None:
     """
     json_data: dict[str, list[str]] = {}
     if dates_path.exists():
-        with dates_path.open("r", encoding="utf-8") as json_file:
-            try:
-                json_data = json.load(json_file)
-            except json.JSONDecodeError:
-                log.warning(f"Could not load '{dates_path}'. Re-creating file.")
+        try:
+            json_data = TypeAdapter(dict[str, list[str]]).validate_json(dates_path.read_text(encoding="utf-8"))
+        except ValidationError:
+            log.warning(f"Could not load '{dates_path}'. Re-creating file.")
 
     new_dates = defaultdict(list)
     for json_key, json_values in json_data.items():
@@ -101,6 +103,8 @@ def update_dates_json(dates_path: Path, predicted_files: list[Path]) -> None:
             log.warning(f"Could not extract date from '{filename}'")
             continue
         new_dates[f"{m.group(1)}-{m.group(2)}-{m.group(3)}"].append(filename)
+    for json_key, filenames in new_dates.items():
+        new_dates[json_key] = list(dict.fromkeys(filenames))  # drop duplicates, keep order
 
     with dates_path.open("w", encoding="utf-8") as json_file:
         json.dump(new_dates, json_file, indent=4)
@@ -109,21 +113,23 @@ def update_dates_json(dates_path: Path, predicted_files: list[Path]) -> None:
 
 
 def _extract_tiff_files(input_path: Path) -> list[Path]:
-    """Extract all .tif files from .zip archives in the input directory.
+    """Combine the bands of each .zip archive in the input directory into one .tif file.
     :param input_path: directory containing the zip files to be processed
+    :returns: the .tif files produced from the zip files of this run only, not older ones left in `input_path`
     """
     zip_files = sorted(input_path.glob("*.zip"))
     if not zip_files:
         log.warning(f"No UP42 zip files found in '{input_path}'!")
         return []
 
+    tif_files = []
     for i, zip_file in enumerate(zip_files):
         log.info(f"Processing {i + 1:2}/{len(zip_files)} '{zip_file.name}'")
-        process_zip(zip_file)
+        tif_files.append(process_zip(zip_file))
         log.info(f"-> Extracted TIFFs from '{zip_file.name}'")
 
-    tif_files = sorted(input_path.glob("*.tif"))
-    log.info(f"Found {len(tif_files)} TIFF files in '{input_path}' after extraction")
+    tif_files = sorted(set(tif_files))
+    log.info(f"Extracted {len(tif_files)} TIFF file(s) from {len(zip_files)} zip file(s)")
     return tif_files
 
 
@@ -170,14 +176,33 @@ def main(
     checkpoint_path = settings.checkpoints.expanduser() / settings.checkpoint_file if settings.checkpoint_file else None
     model = load_model(device, checkpoint_path)
 
+    sea_areas = None
+    if settings.landmask_enabled:
+        sea_areas = load_sea_areas(settings.geojson_path, settings.landmask_path)
+    else:
+        log.info("Land masking is disabled (ML_LANDMASK_ENABLED)")
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=settings.predict_workers) as executor:
-        futures = [executor.submit(predict_litter, tif_file, model, device) for tif_file in tif_files]
+        futures = [
+            executor.submit(predict_litter, tif_file, model, device, sea_areas, settings.landmask_buffer_m)
+            for tif_file in tif_files
+        ]
         show_progress(futures)
 
-    predicted_files = [f.result() for f in futures if f.result() is not None]
-    log.info(f"Successfully predicted {len(predicted_files)}/{len(tif_files)} files")
+    predicted_files: list[Path] = []
+    skipped = 0
+    for f in futures:
+        try:
+            if (predicted := f.result()) is not None:
+                predicted_files.append(predicted)
+        except NoWaterError:
+            skipped += 1
+    failed = len(tif_files) - len(predicted_files) - skipped
+    log.info(f"Successfully predicted {len(predicted_files)}/{len(tif_files)} files ({skipped} without water skipped)")
+    if failed:
+        log.warning(f"Failed to predict {failed}/{len(tif_files)} files")
 
-    moved_files: list[Path] = move_predictions_to_output_path(input_path, output_path)
+    moved_files: list[Path] = move_predictions_to_output_path(predicted_files, output_path)
 
     cleanup_input_tifs(tif_files)
 
@@ -187,15 +212,20 @@ def main(
     update_dates_json(settings.dates_path, moved_files)
 
 
-if __name__ == "__main__":
-    os.chdir(Path(__file__).resolve().parents[1])
-
+def parse_args(argv: list[str] | None = None) -> Namespace:
+    """Parse the command line, deleting the zip files after processing by default."""
     ap = ArgumentParser(description="Run marine litter prediction on TIFF files extracted from UP42 zip archives.")
     ap.add_argument("-d", "--dry-run", action="store_true", help="only tell settings and do some checks")
-    ap.add_argument("--delete-zip", action="store_true", help="delete zip files after processing")
+    ap.add_argument("--delete-zip", action="store_true", help="delete zip files after processing (default)")
     ap.add_argument(
         "--no-delete-zip", action="store_false", dest="delete_zip", help="do not delete zip files after processing"
     )
-    args: Namespace = ap.parse_args()
+    ap.set_defaults(delete_zip=True)
+    return ap.parse_args(argv)
 
+
+if __name__ == "__main__":
+    os.chdir(Path(__file__).resolve().parents[1])
+
+    args = parse_args()
     main(dry_run=args.dry_run, delete_zip=args.delete_zip)

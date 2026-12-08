@@ -1,4 +1,5 @@
 import logging
+import re
 import shutil
 import zipfile
 from pathlib import Path
@@ -8,6 +9,9 @@ from osgeo import gdal
 gdal.UseExceptions()
 
 log = logging.getLogger(__name__)
+
+# TILE_ID comes from the archive's metadata and becomes a filename: allow only plain names, no path components
+_SAFE_TILE_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*")
 
 
 def _safe_extractall(zip_ref: zipfile.ZipFile, dest_dir: Path) -> None:
@@ -27,6 +31,9 @@ def process_zip(zip_path: Path) -> Path:
     Returns a scanline GeoTIFF for efficient sequential processing by the predictor.
     """
     extract_dir = zip_path.parent / zip_path.stem
+    vrt_filename: Path | None = None
+    combined_tif: Path | None = None
+    success = False
     try:
         with zipfile.ZipFile(zip_path, "r") as zip_ref:
             _safe_extractall(zip_ref, extract_dir)
@@ -50,14 +57,18 @@ def process_zip(zip_path: Path) -> Path:
             raise ValueError(f"Tag TILE_ID not found in '{metadata_file.name}'")
         start_index = start_tag_index + len(start_tag)
 
-        # merge bands into one file
         tile_id = metadata_content[start_index:end_index].strip()
+        if not _SAFE_TILE_ID.fullmatch(tile_id):
+            raise ValueError(f"Unsafe or empty TILE_ID in '{metadata_file.name}': {tile_id!r}")
+
+        # merge bands into one file
         vrt_filename = zip_path.parent / f"{tile_id}.vrt"
         vrt_options = gdal.BuildVRTOptions(separate=True, srcNodata=0, VRTNodata=0)
         vrt_dataset = gdal.BuildVRT(str(vrt_filename), [str(f) for f in tif_files], options=vrt_options)
         if vrt_dataset is None:
             raise RuntimeError(f"gdal.BuildVRT produced no dataset for '{vrt_filename.name}'")
-        vrt_dataset = None  # flush/close before reading it back below
+
+        vrt_dataset.Close()
 
         # final data handling
         combined_tif = vrt_filename.with_suffix(".tif")
@@ -71,9 +82,13 @@ def process_zip(zip_path: Path) -> Path:
         )
         if translated is None:
             raise RuntimeError(f"gdal.Translate produced no dataset for '{combined_tif.name}'")
+        translated = None  # flush/close the output
 
-        vrt_filename.unlink()  # clean up
-
+        success = True
         return combined_tif
     finally:
         shutil.rmtree(extract_dir, ignore_errors=True)
+        if vrt_filename is not None:
+            vrt_filename.unlink(missing_ok=True)
+        if not success and combined_tif is not None:
+            combined_tif.unlink(missing_ok=True)  # do not leave a partial output behind

@@ -4,8 +4,8 @@ import logging
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import ConfigDict, Field, field_validator
-from pydantic_settings import BaseSettings
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DFT_PRODUCT_NAME = "sentinel-2-level-2a"
 log = logging.getLogger(__name__)
@@ -32,7 +32,7 @@ class MLSettings(BaseSettings):
     # Sync '.env.example' and your private '.env' accordingly.
     # Like '.env' file: Do not commit credentials to version control!
 
-    model_config = ConfigDict(extra="forbid")  # disallow unknown fields
+    model_config = SettingsConfigDict(extra="forbid")  # disallow unknown fields
 
     # Authentication
     google_creds_path: Path = Field(default=Path("secrets/google_credentials.json"), description="Google credentials")
@@ -49,6 +49,9 @@ class MLSettings(BaseSettings):
     dates_path: Path = Field(default=Path("resources/dates.json"), description="Predicted dates JSON file")
     geojson_path: Path = Field(default=Path("resources/features.geojson"), description="Features to download from UP42")
     input_path: Path = Field(default=Path("images/downloaded"), description="Downloaded images folder (zip/tif files)")
+    landmask_path: Path = Field(
+        default=Path("resources/landmask.geojson"), description="Local copy of sea areas for land masking"
+    )
     output_path: Path = Field(default=Path("images/predicted"), description="Processed images folder (predictions)")
 
     # Processing
@@ -59,6 +62,8 @@ class MLSettings(BaseSettings):
     days_before: int = Field(default=2, ge=1, le=100, description="Search for images at date back from today")
     days_num: int = Field(default=1, ge=1, le=100, description="Number of days starting at date given by 'days_before'")
     device: Literal["cpu", "cuda"] = Field(default="cpu")
+    landmask_buffer_m: float = Field(default=250, ge=0, description="Grow sea areas inland [m] for land masking")
+    landmask_enabled: bool = Field(default=True, description="Mask land before prediction")
     order_workers: int = Field(default=3, ge=1, description="Number of parallel workers for ordering (download)")
     predict_workers: int = Field(default=1, ge=1, description="Number of parallel workers for prediction")
     product_name: str = Field(default=DFT_PRODUCT_NAME, description="See https://docs.up42.com/sdk/sdk-glossary")
@@ -67,7 +72,7 @@ class MLSettings(BaseSettings):
         "bucket_name", "checkpoint_file", "device", "log_format", "log_level", "product_name", mode="before"
     )
     @classmethod
-    def strip_str_fields(cls, v: str) -> str:
+    def strip_str_fields(cls, v: object) -> object:
         return _strip_quotes(v) if isinstance(v, str) else v
 
     @field_validator(
@@ -76,6 +81,7 @@ class MLSettings(BaseSettings):
         "geojson_path",
         "google_creds_path",
         "input_path",
+        "landmask_path",
         "output_path",
         "up42_creds_path",
         mode="before",
@@ -88,9 +94,12 @@ class MLSettings(BaseSettings):
         return v.expanduser()
 
     def __init__(self, env_file: str | Path | None = None, **kwargs: Any) -> None:  # noqa: ANN401
-        if env_file and not Path(env_file).is_file():
-            raise FileNotFoundError(str(env_file))
-        env_file_str = str(env_file) if env_file else None
+        if env_file is None or env_file == "":
+            env_file_str = None
+        else:
+            env_file_str = str(env_file)
+            if not Path(env_file_str).is_file():
+                raise FileNotFoundError(env_file_str)
         super().__init__(_env_prefix="ML_", _env_file=env_file_str, _env_file_encoding="utf-8", **kwargs)
 
     def as_tuples(self) -> list[tuple[str, Any, Any, str | None]]:
