@@ -117,7 +117,7 @@ def main() -> None:
     args = parser.parse_args()
 
     problem = display_problem()
-    if problem:
+    if problem is not None:
         raise SystemExit(
             f"{problem}.\nThe devcontainer gets the host's X socket forwarded, but not the "
             "authorisation for it, so run 'xhost +local:' on the host and try again "
