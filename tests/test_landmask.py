@@ -221,6 +221,7 @@ def test_load_sea_areas_invalid_response_keeps_local_copy(
     assert cache.read_bytes() == cached
 
 
+@pytest.mark.live
 def test_fetch_sea_areas_live():
     try:
         sea_areas = landmask._fetch_sea_areas((17.0, 41.0, 19.0, 43.0))

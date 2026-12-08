@@ -64,6 +64,7 @@ def predict_litter(
 
     log.info(f"Predict '{tif_file.name}' using {cpu_or_cuda.upper()}")
     temp_predicted = tif_file.parent / f"{tif_file.stem}_temp_predicted.tif"
+    result_cog_tif = tif_file.parent / f"{tif_file.stem}_prediction.tif"
     try:
         water = None
         if sea_areas is not None:
@@ -83,7 +84,6 @@ def predict_litter(
         if water is not None:
             zero_land(temp_predicted, water)
 
-        result_cog_tif = tif_file.parent / f"{tif_file.stem}_prediction.tif"
         translated = gdal.Translate(
             str(result_cog_tif),
             str(temp_predicted),
@@ -91,6 +91,7 @@ def predict_litter(
         )
         if translated is None:
             raise RuntimeError(f"gdal.Translate produced no dataset for '{result_cog_tif.name}'")
+        translated = None  # flush/close the COG before it is moved and published
 
         log.info(f"  '{tif_file.name}': success")
 
@@ -109,6 +110,7 @@ def predict_litter(
         raise
     except Exception:
         log.exception(f"Error processing {tif_file}")
+        result_cog_tif.unlink(missing_ok=True)  # do not leave a partial prediction to be published
         return None
     finally:
         temp_predicted.unlink(missing_ok=True)  # remove temporary file, even on failure

@@ -11,6 +11,19 @@ from shapely.geometry import box
 from marine_litter.ml_settings import MLSettings
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption("--run-live", action="store_true", help="also run tests marked 'live' (need network access)")
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    if config.getoption("--run-live"):
+        return
+    skip_live = pytest.mark.skip(reason="needs network access, run with --run-live")
+    for item in items:
+        if "live" in item.keywords:
+            item.add_marker(skip_live)
+
+
 @pytest.fixture(scope="session")
 def an_up42_zip(testdata_root: Path) -> Path:
     return testdata_root / "up42_ordered_example_01.zip"

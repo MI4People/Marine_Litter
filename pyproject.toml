@@ -137,3 +137,4 @@ all = "error"
 [tool.pytest.ini_options]
 addopts = "--tb=short --cov=src --cov-report=term-missing"
 pythonpath = ["src"]
+markers = ["live: needs network access to external services, run only with --run-live"]
